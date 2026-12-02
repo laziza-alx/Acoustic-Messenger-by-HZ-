@@ -1,8 +1,14 @@
 """Plot BER summaries from the existing Acoustic Messenger receiver's trials.csv.
 
 Usage (from the project root):
-    python plot_results.py
-    python plot_results.py --csv results/trials.csv --output results/plots
+    python plot_test.py
+    python plot_test.py --csv results/trials.csv --output results/plots
+
+Each graph puts every tested setting at an evenly spaced position (sorted),
+so close values like 0.010, 0.011, 0.012 s do not pile up. For each setting it
+shows every single trial (small dots), the min-max spread (grey bar), the mean
+BER (big dot: green = reliable, red = not) and how many trials were run (n=).
+"Reliable" means mean BER <= RELIABLE_BER (5%, i.e. at most 1 error in 32 bits).
 
 When running receiver.py, set Trial note as one of:
     experiment=bit_duration; trial=1
@@ -19,7 +25,7 @@ import csv
 import re
 from collections import defaultdict
 from pathlib import Path
-from statistics import mean, stdev
+from statistics import mean
 
 import matplotlib
 matplotlib.use("Agg")  # Save PNGs without opening a graphical window.
@@ -29,11 +35,14 @@ ROOT = Path(__file__).resolve().parent
 DEFAULT_CSV = ROOT / "results" / "trials.csv"
 DEFAULT_OUTPUT = ROOT / "results" / "plots"
 
+RELIABLE_BER = 0.05
+
+# name: (x-axis label, numeric or category, does a bigger value mean easier decoding?)
 EXPERIMENTS = {
-    "bit_duration": ("Bit Duration (s)", "numeric"),
-    "tone_separation": ("Tone Separation (Hz)", "numeric"),
-    "background_interference": ("Background Interference", "category"),
-    "timing_offset": ("Timing Offset (ms)", "numeric"),
+    "bit_duration": ("Bit Duration (s)", "numeric", True),
+    "tone_separation": ("Tone Separation |f1 - f0| (Hz)", "numeric", True),
+    "background_interference": ("Background Interference", "category", False),
+    "timing_offset": ("Timing Offset (ms)", "numeric", False),
 }
 
 
@@ -105,50 +114,85 @@ def load_groups(csv_path):
     return groups, ignored
 
 
+def reliable_from(keys, averages):
+    """Smallest tested value from which every larger tested value is reliable."""
+    start = None
+    for key, avg in zip(reversed(keys), reversed(averages)):
+        if avg > RELIABLE_BER:
+            break
+        start = key
+    return start
+
+
 def make_plot(experiment, settings, output_dir):
-    xlabel, style = EXPERIMENTS[experiment]
+    xlabel, style, bigger_is_better = EXPERIMENTS[experiment]
     if not settings:
         print(f"SKIP {experiment}: no labelled valid trials")
         return
 
     if style == "numeric":
         keys = sorted(settings)
+        labels = [f"{k:g}" for k in keys]
     else:
         preferred = ["quiet", "talking", "music"]
         keys = [k for k in preferred if k in settings]
         keys += sorted(k for k in settings if k not in keys)
+        labels = [str(k).title() for k in keys]
 
-    averages = [mean(settings[key]) for key in keys]
-    variability = [stdev(settings[key]) if len(settings[key]) > 1 else 0.0 for key in keys]
-    counts = [len(settings[key]) for key in keys]
+    averages = [mean(settings[k]) for k in keys]
+    lows = [min(settings[k]) for k in keys]
+    highs = [max(settings[k]) for k in keys]
+    counts = [len(settings[k]) for k in keys]
+    colors = ["tab:green" if avg <= RELIABLE_BER else "tab:red" for avg in averages]
+    x = list(range(len(keys)))
 
-    fig, ax = plt.subplots(figsize=(8, 5))
+    fig, ax = plt.subplots(figsize=(9, 5))
+    top = max(0.2, min(1.05, max(highs) + 0.15))
+
+    if bigger_is_better and style == "numeric":
+        start = reliable_from(keys, averages)
+        if start is not None:
+            i = keys.index(start)
+            ax.axvspan(i - 0.5, len(keys) - 0.5, color="tab:green", alpha=0.08)
+            ax.axvline(i - 0.5, color="tab:green", linestyle=":", linewidth=1.5)
+            ax.text(i - 0.4, top * 0.93, f"reliable from {start:g}", color="tab:green",
+                    fontsize=10, fontweight="bold", va="top")
+
     if style == "numeric":
-        ax.errorbar(keys, averages, yerr=variability, fmt="o-", capsize=5, linewidth=2)
-        ax.set_xticks(keys)
+        ax.plot(x, averages, "-", color="tab:blue", linewidth=2, zorder=2, label="mean BER")
     else:
-        x = list(range(len(keys)))
-        ax.bar(x, averages, yerr=variability, capsize=5)
-        ax.set_xticks(x, labels=[str(k).title() for k in keys])
+        ax.bar(x, averages, width=0.5, color=colors, alpha=0.35, label="mean BER")
+    ax.vlines(x, lows, highs, color="grey", linewidth=7, alpha=0.3, label="min-max of trials")
+    trial_x = [xi for xi, k in zip(x, keys) for _ in settings[k]]
+    trial_y = [ber for k in keys for ber in settings[k]]
+    ax.scatter(trial_x, trial_y, s=18, color="black", alpha=0.6, zorder=3, label="single trial")
+    ax.scatter(x, averages, s=80, color=colors, edgecolor="black", zorder=4)
+    ax.axhline(RELIABLE_BER, color="tab:green", linestyle="--", linewidth=1,
+               label=f"reliable limit (BER <= {RELIABLE_BER:.0%})")
 
-    # Counts disclose how many real trials support each point/bar.
-    for x_value, avg, count in zip((keys if style == "numeric" else range(len(keys))), averages, counts):
-        ax.annotate(f"n={count}", (x_value, avg), textcoords="offset points",
+    for xi, high, count in zip(x, highs, counts):
+        ax.annotate(f"n={count}", (xi, high), textcoords="offset points",
                     xytext=(0, 8), ha="center", fontsize=9)
 
+    ax.set_xticks(x, labels=labels)
+    ax.set_xlim(-0.5, len(keys) - 0.5)
+    ax.set_ylim(-0.02, top)
     ax.set_title(experiment.replace("_", " ").title() + " vs BER")
-    ax.set_xlabel(xlabel)
-    ax.set_ylabel("Mean Bit Error Rate (BER)")
-    ax.set_ylim(0, 1.05)
+    ax.set_xlabel(xlabel + ("   (tested values, evenly spaced)" if style == "numeric" else ""))
+    ax.set_ylabel("Bit Error Rate (BER)")
     ax.grid(axis="y", alpha=0.3)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.16), ncol=4, fontsize=8, frameon=False)
     fig.tight_layout()
     output = output_dir / f"{experiment}_ber.png"
     fig.savefig(output, dpi=180)
     plt.close(fig)
 
     print(f"SAVED {output}")
-    for key, avg, count in zip(keys, averages, counts):
-        print(f"  {str(key):>12}  trials={count:<4} mean BER={avg:.4f}")
+    for label, avg, low, high, count in zip(labels, averages, lows, highs, counts):
+        print(f"  {label:>10}  trials={count:<3} mean BER={avg:.4f}  min={low:.4f}  max={high:.4f}")
+    if bigger_is_better and style == "numeric":
+        start = reliable_from(keys, averages)
+        print(f"  Reliable (mean BER <= {RELIABLE_BER:.0%}) from: {'none' if start is None else f'{start:g}'}")
 
 
 def main():
@@ -156,7 +200,7 @@ def main():
     parser.add_argument("--csv", type=Path, default=DEFAULT_CSV,
                         help="CSV created by receiver.py (default: results/trials.csv)")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT,
-                        help="Output folder for four graphs (default: results/plots)")
+                        help="Output folder for the graphs (default: results/plots)")
     args = parser.parse_args()
 
     if not args.csv.is_file():
