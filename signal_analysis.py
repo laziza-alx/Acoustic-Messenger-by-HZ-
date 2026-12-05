@@ -1,18 +1,19 @@
 """
-signal_analysis.py -- Direct DFT and Robust FSK Signal Analysis Core
+signal_analysis.py -- Direct DFT & Spectral Analysis Core (Person 3)
+                      + FSK Receiver Compatibility Helpers
 
-Provides:
-1. Reference nested-loop Direct DFT (`direct_dft`).
-2. Memory-bounded block-vectorized Direct DFT (`direct_dft_vectorized`) and
-   selective-bin Direct DFT (`direct_dft_bins`), without using FFT.
-3. Standalone WAV loader and windowed spectral analysis (`load_wav`,
-   `compute_spectrum`).
-4. Four-outcome FSK bit decoder (`0`, `1`, `?`, `No signal`) with noise-floor/SNR,
-   silence, contrast, and out-of-band interference checks.
-5. Independent FSK message boundary detector (`find_message_bounds`,
-   `refine_start`) that does not use the ground-truth bit sequence.
-6. Explicit bit-sequence comparison and BER/erasure metrics
-   (`compare_bit_sequences`).
+Core DFT & Spectral Analysis (Person 3):
+1. Explicit nested-loop Direct DFT (`direct_dft`), without FFT.
+2. Frequency-bin centers (`dft_frequencies`), windowing (`make_window`),
+   one-sided spectrum computation (`compute_spectrum`), dominant frequency
+   detection (`detect_frequency`), phase/magnitude helper (`analyze_signal`),
+   and WAV loading (`load_wav`).
+
+Compatibility Layer (FSK decoding & message bounds for receiver/tests):
+- Retained intact for `dft_receiver.py`, `test_bits.py`, and `test_spectrum.py`:
+  `direct_dft_batch`, `analyze_bit_interval`, `decode_bit`,
+  `find_message_bounds`, `refine_start`, `decode_signal_message`,
+  and `compare_bit_sequences`.
 """
 
 import wave
@@ -37,98 +38,20 @@ DEFAULT_MIN_CONTRAST = 0.25
 # ============================================================================
 
 def direct_dft(signal):
-    """Reference O(N^2) Direct DFT using explicit nested loops."""
+    """Explicit O(N^2) Direct DFT using nested loops (no FFT).
+
+    Computes X[k] = sum_{n=0}^{N-1} x[n] * exp(-j * 2 * pi * k * n / N).
+    """
     x = np.asarray(signal, dtype=complex)
     N = len(x)
     result = np.zeros(N, dtype=complex)
 
     for k in range(N):
         for n in range(N):
-            angle = -2 * np.pi * k * n / N
+            angle = -2.0 * np.pi * k * n / N
             result[k] += x[n] * (np.cos(angle) + 1j * np.sin(angle))
 
     return result
-
-
-def direct_dft_vectorized(signal, block_size=256):
-    """Exact O(N^2) Direct DFT via NumPy row-blocks (avoids N x N allocation).
-
-    Computes X[k] = sum_{n=0}^{N-1} x[n] * exp(-j * 2 * pi * k * n / N)
-    in chunks of `block_size` frequency bins so peak memory is O(block_size * N).
-    For real inputs, exploits Hermitian symmetry X[N - k] = conj(X[k]) to halve
-    the number of computed bins.
-    """
-    x = np.asarray(signal)
-    N = len(x)
-    if N == 0:
-        return np.zeros(0, dtype=np.complex128)
-
-    is_real = np.isrealobj(x)
-    x_c = np.asarray(x, dtype=np.complex128)
-    n = np.arange(N, dtype=np.float64)
-    result = np.empty(N, dtype=np.complex128)
-    step = max(1, int(block_size))
-    limit = (N // 2 + 1) if is_real else N
-
-    for k_start in range(0, limit, step):
-        k_end = min(k_start + step, limit)
-        k = np.arange(k_start, k_end, dtype=np.float64)[:, None]
-        basis = np.exp(-2j * np.pi * (k * n[None, :]) / N)
-        result[k_start:k_end] = basis @ x_c
-
-    if is_real and N > 2:
-        # Fill negative-frequency half via X[N - k] = conj(X[k]).
-        mirror_end = (N + 1) // 2
-        result[N // 2 + 1:] = np.conj(result[1:mirror_end][::-1])
-
-    return result
-
-
-def direct_dft_batch(signals, fs, window="hann", block_size=256):
-    """Compute one-sided Direct DFT spectra for a 2D batch (M, N) of equal-length
-    real bit segments, reusing each block_size x N DFT basis across all M segments."""
-    arr = np.asarray(signals, dtype=np.float64)
-    if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
-        return np.zeros(0), np.zeros((0, 0)), np.zeros((0, 0), dtype=np.complex128)
-
-    M, N = arr.shape
-    win = make_window(N, window)
-    win_sum = float(np.sum(win))
-    if win_sum <= 0:
-        win = np.ones(N, dtype=np.float64)
-        win_sum = float(N)
-
-    weighted = (arr * win[None, :]).astype(np.complex128)
-    half = N // 2 + 1
-    n = np.arange(N, dtype=np.float64)
-    step = max(1, int(block_size))
-    X_half = np.empty((M, half), dtype=np.complex128)
-
-    for k_start in range(0, half, step):
-        k_end = min(k_start + step, half)
-        k = np.arange(k_start, k_end, dtype=np.float64)[:, None]
-        basis = np.exp(-2j * np.pi * (k * n[None, :]) / N)
-        X_half[:, k_start:k_end] = weighted @ basis.T
-
-    freqs = dft_frequencies(N, fs)
-    mags = np.abs(X_half) * 2.0 / win_sum
-    mags[:, 0] *= 0.5
-    if N % 2 == 0 and half > 1:
-        mags[:, -1] *= 0.5
-    return freqs, mags, X_half
-
-
-def direct_dft_bins(signal, bin_indices):
-    """Exact Direct DFT evaluated only at the requested integer bin indices."""
-    x = np.asarray(signal, dtype=np.complex128)
-    N = len(x)
-    k = np.asarray(bin_indices, dtype=np.float64)
-    if N == 0 or len(k) == 0:
-        return np.zeros(len(k), dtype=np.complex128)
-
-    n = np.arange(N, dtype=np.float64)
-    basis = np.exp(-2j * np.pi * (k[:, None] * n[None, :]) / N)
-    return basis @ x
 
 
 def dft_frequencies(N, fs):
@@ -206,7 +129,7 @@ def make_window(N, window_type="hann"):
     raise ValueError(f"Unsupported window type: {window_type}")
 
 
-def compute_spectrum(segment, fs, window="hann", method="dft_vectorized", block_size=256):
+def compute_spectrum(segment, fs, window="hann", method="dft"):
     """Compute normalized one-sided spectrum using Direct DFT or reference FFT.
 
     Returns (frequencies_hz, one_sided_amplitude, full_complex_spectrum).
@@ -224,10 +147,8 @@ def compute_spectrum(segment, fs, window="hann", method="dft_vectorized", block_
         win_sum = float(N)
 
     weighted = x * win
-    m = (method or "dft_vectorized").strip().lower()
-    if m in ("dft_vectorized", "dft", "vectorized"):
-        X = direct_dft_vectorized(weighted, block_size=block_size)
-    elif m in ("dft_loop", "loop"):
+    m = (method or "dft").strip().lower()
+    if m in ("dft", "dft_loop", "loop"):
         X = direct_dft(weighted)
     elif m == "fft":
         X = np.fft.fft(weighted)
@@ -245,10 +166,10 @@ def compute_spectrum(segment, fs, window="hann", method="dft_vectorized", block_
 
 
 # ============================================================================
-# 3. Single-segment frequency detection & robust 4-outcome FSK decoding
+# 3. Spectral peak & phase analysis (Person 3 core)
 # ============================================================================
 
-def detect_frequency(signal, fs, window="hann", method="dft_vectorized"):
+def detect_frequency(signal, fs, window="hann", method="dft"):
     """Return the strongest non-DC frequency (Hz) in `signal`."""
     freqs, mag, _ = compute_spectrum(signal, fs, window=window, method=method)
     if len(mag) <= 1:
@@ -258,13 +179,18 @@ def detect_frequency(signal, fs, window="hann", method="dft_vectorized"):
     return float(freqs[int(np.argmax(mag_no_dc))])
 
 
-def analyze_signal(signal, fs, window="hann", method="dft_vectorized"):
+def analyze_signal(signal, fs, window="hann", method="dft"):
     """Return (frequencies_hz, amplitude_spectrum, phase_deg) for positive bins."""
     freqs, mag, X = compute_spectrum(signal, fs, window=window, method=method)
     half = len(freqs)
     phase = np.angle(X[:half], deg=True) if half > 0 else np.zeros(0)
     return freqs, mag, phase
 
+
+# ============================================================================
+# 4. Compatibility Layer: FSK decoding, bounds detection & BER reporting
+#    (Retained for dft_receiver.py, test_bits.py, and test_spectrum.py)
+# ============================================================================
 
 def _target_band_indices(freqs, f0, f1, band_bins=DEFAULT_BAND_BINS):
     """Return disjoint bin index slices around f0 and f1."""
@@ -386,7 +312,7 @@ def analyze_bit_interval(
     f0=1000.0,
     f1=2000.0,
     window="hann",
-    method="dft_vectorized",
+    method="dft",
     band_bins=DEFAULT_BAND_BINS,
     min_power=DEFAULT_MIN_POWER,
     min_snr=DEFAULT_MIN_SNR,
@@ -394,7 +320,8 @@ def analyze_bit_interval(
     min_contrast=DEFAULT_MIN_CONTRAST,
 ):
     """Evaluate one bit interval and return 4-outcome decision plus diagnostics."""
-    freqs, mag, _ = compute_spectrum(signal, fs, window=window, method=method)
+    resolved_method = "dft" if method in ("dft_vectorized", "vectorized") else method
+    freqs, mag, _ = compute_spectrum(signal, fs, window=window, method=resolved_method)
     return _evaluate_spectrum_gates(
         freqs,
         mag,
@@ -414,7 +341,7 @@ def decode_bit(
     f0=1000.0,
     f1=2000.0,
     window="hann",
-    method="dft_vectorized",
+    method="dft",
     band_bins=DEFAULT_BAND_BINS,
     min_power=DEFAULT_MIN_POWER,
     min_snr=DEFAULT_MIN_SNR,
@@ -673,6 +600,40 @@ def refine_start(x, fs, t_coarse_start, t_coarse_end, bit_duration, f0, f1, guar
     return best_t
 
 
+def direct_dft_batch(signals, fs, window="hann", block_size=256):
+    """Compute one-sided Direct DFT spectra for a 2D batch (M, N) of equal-length
+    real bit segments (used by `decode_signal_message` for dft_receiver.py)."""
+    arr = np.asarray(signals, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
+        return np.zeros(0), np.zeros((0, 0)), np.zeros((0, 0), dtype=np.complex128)
+
+    M, N = arr.shape
+    win = make_window(N, window)
+    win_sum = float(np.sum(win))
+    if win_sum <= 0:
+        win = np.ones(N, dtype=np.float64)
+        win_sum = float(N)
+
+    weighted = (arr * win[None, :]).astype(np.complex128)
+    half = N // 2 + 1
+    n = np.arange(N, dtype=np.float64)
+    step = max(1, int(block_size))
+    X_half = np.empty((M, half), dtype=np.complex128)
+
+    for k_start in range(0, half, step):
+        k_end = min(k_start + step, half)
+        k = np.arange(k_start, k_end, dtype=np.float64)[:, None]
+        basis = np.exp(-2j * np.pi * (k * n[None, :]) / N)
+        X_half[:, k_start:k_end] = weighted @ basis.T
+
+    freqs = dft_frequencies(N, fs)
+    mags = np.abs(X_half) * 2.0 / win_sum
+    mags[:, 0] *= 0.5
+    if N % 2 == 0 and half > 1:
+        mags[:, -1] *= 0.5
+    return freqs, mags, X_half
+
+
 def decode_signal_message(
     x,
     fs,
@@ -682,7 +643,7 @@ def decode_signal_message(
     guard=DEFAULT_GUARD,
     offset_ms=0.0,
     window="hann",
-    method="dft_vectorized",
+    method="dft",
     band_bins=DEFAULT_BAND_BINS,
     min_power=DEFAULT_MIN_POWER,
     min_snr=DEFAULT_MIN_SNR,
