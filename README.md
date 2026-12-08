@@ -4,6 +4,16 @@ Acoustic Messenger: A BFSK-Based Acoustic Communication System
 
 Signals and Systems — Term Project
 INHA University in Tashkent
+Project Team
+
+Student ID
+
+Full Name
+
+U2410003 ABDIJABBOROVA LAZIZA
+U2410004 ABDIKADIROVA MALIKAXON
+U2410081 GULOMJONOVA EZOZAKHON
+U2410237 SOY YEKATERINA
 
 Project Overview
 
